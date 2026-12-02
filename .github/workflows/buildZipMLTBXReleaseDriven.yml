@@ -16,7 +16,7 @@ jobs:
     steps:
       # Runs commands using the runners shell
       - name: checkout the repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup octave
         run:  sudo apt update ; sudo apt install -y octave

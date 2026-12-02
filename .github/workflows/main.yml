@@ -32,7 +32,7 @@ jobs:
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - name: Check out Psychtoolbox repository to runner.
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Add SR-Research Eyelink repositories.
         #run:  sudo apt-key adv --fetch-keys https://apt.sr-research.com/SRResearch_key.gpg ; sudo add-apt-repository 'deb [arch=amd64] https://apt.sr-research.com SRResearch main'
@@ -87,7 +87,7 @@ jobs:
   #  steps:
   #    # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
   #    - name: Check out Psychtoolbox repository to runner.
-  #      uses: actions/checkout@v4
+  #      uses: actions/checkout@v7
   #
   #    - name: Setup additional build and runtime dependencies of Psychtoolbox. Currently only libapriltag
   #      run:  sudo apt update ; sudo apt install -y octave-psychtoolbox-3 liboctave-dev freeglut3-dev libapriltag-dev
