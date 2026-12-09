@@ -224,8 +224,20 @@ if strcmpi(cmd, 'CheckInstallLMLibs')
         warning(s);
     end
 
+    outdated = 0;
+    if ~isempty(strfind(PsychtoolboxVersion, 'Debian package'))
+        % NeuroDebian package:
+        l = dir(which('libLexActivator.so'));
+        d = dir(which('DownloadLexActivator'));
+
+        % Check if libLexActivator.so is older than DownloadLexActivator.m, iow.
+        % if it might need a redownload+reinstall by DownloadLexActivator to
+        % receive an update:
+        outdated = isempty(l) || (l.datenum < d.datenum);
+    end
+
     if (~IsLinux && (~exist('libLexActivator.dylib', 'file') || ~exist('LexActivator.dll', 'file'))) || ...
-       (IsLinux && ~IsOctave && ~exist('libLexActivator.so', 'file'))
+       (IsLinux && ~IsOctave && (~exist('libLexActivator.so', 'file') || outdated))
         % Nope. Try to download and install them. This will happen for a
         % PTB checked out from our git repository or extracted from the
         % full source code zip files, or from Matlab Add-On manager,
