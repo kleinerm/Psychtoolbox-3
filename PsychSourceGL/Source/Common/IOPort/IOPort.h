@@ -98,6 +98,8 @@ int    PsychReadIOPort(int handle, void** readbuffer, unsigned int amount, int b
 int PsychBytesAvailableIOPort(int handle);
 void PsychPurgeIOPort(int handle);
 void PsychFlushIOPort(int handle);
+// Handle read thread messages:
+void PsychPrintfIOPort(const char *fmt, ...);
 
 //end include once
 #endif
