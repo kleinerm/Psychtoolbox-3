@@ -139,14 +139,17 @@ end
 
 if mode==2
     % Build WaitSecs.mex:
-    if IsWayland
-      % On Wayland, -DPTB_USE_WAYLAND, so the WaitSecs Version identifies as Wayland system:
-      mex --output ../Projects/Linux/build/WaitSecs.mex -Wno-date-time -DPTBMODULE_WaitSecs -DPTB_USE_WAYLAND -DPTBOCTAVE3MEX -ICommon/Base -ILinux/Base -ICommon/WaitSecs -ICommon/Screen  Linux/Base/*.c Common/Base/*.c Common/WaitSecs/*.c -lc -lrt -ldl
-    else
-      mex --output ../Projects/Linux/build/WaitSecs.mex -Wno-date-time -DPTBMODULE_WaitSecs -DPTBOCTAVE3MEX -ICommon/Base -ILinux/Base -ICommon/WaitSecs -ICommon/Screen  Linux/Base/*.c Common/Base/*.c Common/WaitSecs/*.c -lc -lrt -ldl
-    end
+    mex --output ../Projects/Linux/build/WaitSecs.mex -Wno-date-time -DPTBMODULE_WaitSecs -DPTBOCTAVE3MEX -ICommon/Base -ILinux/Base -ICommon/WaitSecs -ICommon/Screen  Linux/Base/*.c Common/Base/*.c Common/WaitSecs/*.c -lc -lrt -ldl
 
     unix(['cp ../Projects/Linux/build/WaitSecs.mex ' PsychtoolboxRoot target]);
+end
+
+if mode==200 && ~neurodebianbuild
+    % Build WaitSecs.mex for Wayland:
+    % On Wayland, -DPTB_USE_WAYLAND, so the WaitSecs Version identifies as Wayland system:
+    mex --output ../Projects/Linux/build/WaitSecs.mex -Wno-date-time -DPTBMODULE_WaitSecs -DPTB_USE_WAYLAND -DPTBOCTAVE3MEX -ICommon/Base -ILinux/Base -ICommon/WaitSecs -ICommon/Screen  Linux/Base/*.c Common/Base/*.c Common/WaitSecs/*.c -lc -lrt -ldl
+
+    unix(['cp ../Projects/Linux/build/WaitSecs.mex ' PsychtoolboxRoot target 'Wayland/']);
 end
 
 if mode==3
