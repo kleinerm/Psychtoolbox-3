@@ -209,7 +209,7 @@ try
 
     % Open double-buffered fullscreen (kms-pageflipped) window with black background and
     % request automatically selected VRR mode for fine-grained visual stimulus onset:
-    PsychImaging('AddTask', 'General', 'UseFineGrainedTiming'); %, [], [], 144/2);
+    PsychImaging('AddTask', 'General', 'UseFineGrainedTiming', [], [], 50);
 
     [w, rect] = PsychImaging('OpenWindow', screenNumber, 0);
     HideCursor(w);
