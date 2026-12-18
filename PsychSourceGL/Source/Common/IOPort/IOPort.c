@@ -126,6 +126,8 @@ PsychError PsychExitIOPort(void)
         if (portRecordBank[i].portType) PsychCloseIOPort(i);
     }
 
+    PsychPrintfIOPort((const char *)1);
+
     return(PsychError_none);
 }
 
@@ -171,6 +173,7 @@ PsychError PsychCloseIOPort(int handle)
     switch(portRecord->portType) {
         case kPsychIOPortSerial:
             // Close serial port:
+            PsychPrintfIOPort(NULL);
             PsychIOOSCloseSerialPort(portRecord->device);
         break;
 
@@ -196,6 +199,7 @@ int PsychWriteIOPort(int handle, void* writedata, unsigned int amount, int block
     switch(portRecord->portType) {
         case kPsychIOPortSerial:
             // Write to serial port:
+            PsychPrintfIOPort(NULL);
             return(PsychIOOSWriteSerialPort(portRecord->device, writedata, amount, blocking, errmsg, timestamp));
         break;
 
@@ -214,6 +218,7 @@ int PsychReadIOPort(int handle, void** readbuffer, unsigned int amount, int bloc
     switch(portRecord->portType) {
         case kPsychIOPortSerial:
             // Read from serial port:
+            PsychPrintfIOPort(NULL);
             return(PsychIOOSReadSerialPort(portRecord->device, readbuffer, amount, blocking, errmsg, timestamp));
         break;
 
@@ -232,6 +237,7 @@ int PsychBytesAvailableIOPort(int handle)
     switch(portRecord->portType) {
         case kPsychIOPortSerial:
             // Read from serial port:
+            PsychPrintfIOPort(NULL);
             return(PsychIOOSBytesAvailableSerialPort(portRecord->device));
         break;
 
@@ -265,12 +271,120 @@ void PsychFlushIOPort(int handle)
     switch(portRecord->portType) {
         case kPsychIOPortSerial:
             // Purge serial port:
+            PsychPrintfIOPort(NULL);
             PsychIOOSFlushSerialPort(portRecord->device);
         break;
 
         default:
             PsychErrorExitMsg(PsychError_internal, "Unknown portType - Unsupported.");
     }
+}
+
+
+// Handle printf messages issued from within the reader thread.
+//   Use from within reader thread: 
+//	   PsychPrintfIOPort(const char *fmt, ...): Asynchronous printf().
+//	   PsychPrintfIOPort((const char *)-1):     Asynchronous request to abort the entire script by throwing an Octave/MATLAB error.
+//                                              The reader thread should kill itself after having issued this request.
+//   Use from within the main thread:
+//     PsychPrintfIOPort(NULL):            Flush accumulated messages (and/or handle abort request).
+//     PsychPrintfIOPort((const char *)1): Cleanup.
+//
+// When printf() is called from the background reader thread, its output does not necessarily reach the MATLAB/Octave command 
+// window. Using PsychPrintfIOPort() instead buffers the messages until they are flushed out when the main thread calls
+// PsychPrintfIOPort(NULL). These calls are made mainly in this file (IOPort.c), usually before any user IOPort command is 
+// executed.
+// This function is neither device specific nor does it care how many reader threads are currently running. 
+// This function will self-initialize, usually from within the main thread while opening the first device.
+// If the last message that fit into the message buffer is older than 5s, then all pending messages are discarded upon 
+// the next flush. This prevents stale messages from being printed, for example, when the IOPort module was not cleaned
+// up by the previous script, which would leave the background thread running and potentially trying to print messages. 
+void PsychPrintfIOPort(const char *fmt, ...) 
+{
+#define MSG_BUF_MAXLEN	2048
+    static char* msgBuf = NULL;
+    static int   msgBufLen = 0;			// excluding terminating NULL character
+    static bool  isErr;
+    static double lastWallTime;
+    static psych_mutex mutex;
+    va_list args;
+    int		len;
+    char	*c;
+
+    if (fmt == (const char *)1) {
+        // Cleanup.
+        if (msgBuf != NULL) {
+            free(msgBuf);
+            msgBuf = NULL;
+            PsychDestroyMutex(&mutex);
+        }
+        msgBufLen = 0;
+        return;
+    }
+    if (msgBuf == NULL) {
+        // Initialize this function on-the-fly. 
+        PsychInitMutex(&mutex);
+        msgBuf = malloc(MSG_BUF_MAXLEN);
+        msgBufLen = 0;
+        isErr = false;
+    }
+    if (fmt == NULL) {
+        if (msgBufLen == 0)
+            return;
+        // Flush message buffer.
+        PsychLockMutex(&mutex);
+        if (PsychGetWallClockSeconds() < lastWallTime + 5) {
+            // Messages are assumed to be fresh enough for being of interest.
+            if (msgBufLen == MSG_BUF_MAXLEN) {
+                // Buffer overflow. Truncate the message at the last line end (if we can find any).
+                msgBuf[MSG_BUF_MAXLEN-1] = '\0';
+                c = strrchr(msgBuf,'\n');
+                if (c!=NULL) {
+                    if (c[1]=='\r')
+                        c++;
+                    c[1] = '\0';
+                }
+                printf("%s[...]\n", msgBuf);
+            } else {
+                // Print message without re-interpreting it.
+                printf("%s", msgBuf);
+            }
+        }
+        msgBufLen = 0;
+        PsychUnlockMutex(&mutex);
+        // Handle abortion request.
+        if (isErr) {
+            isErr = false;
+            PsychErrMsgTxt("Severe error occurred in background read thread. This is likely NOT related to the currently executed IOPort function!");
+        }
+        return;
+    }
+
+    //------------------------
+    // Presumably executed within a reader thread.
+    if (isErr || fmt == (const char *)-1) {
+        // Request aborting the script (and not accepting more messages).
+        isErr = true;
+        return;
+    }
+    // Handle regular printf() message.
+    PsychLockMutex(&mutex);
+    va_start(args, fmt);
+    len = vsnprintf(&msgBuf[msgBufLen], MSG_BUF_MAXLEN-msgBufLen, fmt, args);
+    va_end(args);
+    if (len < 0) {
+        // Encoding error. Only few encoding errors can and will be detected this way. 
+        // Normally, wrong encodings will rather cause hard program crashes (i.e., taking also MATLAB down).
+        len = snprintf(&msgBuf[msgBufLen], MSG_BUF_MAXLEN-msgBufLen, "[args error] %s\n", fmt);
+    }
+    if (len > 0) {
+        msgBufLen += len;
+        if (msgBufLen > MSG_BUF_MAXLEN)
+            msgBufLen = MSG_BUF_MAXLEN;
+        else
+            lastWallTime = PsychGetWallClockSeconds();
+    }
+    PsychUnlockMutex(&mutex);
 }
 
 
@@ -470,6 +584,9 @@ PsychError IOPORTOpenSerialPort(void)
     for (handle=0; (handle < PSYCH_MAX_IOPORTS) && (portRecordBank[handle].portType); handle++);
     if (portRecordBank[handle].portType) PsychErrorExitMsg(PsychError_user, "Maximum number of open Input/Output ports exceeded.");
     // handle is index into our port record...
+
+    // Possibly initialize PsychPrintfIOPort()
+    PsychPrintfIOPort(NULL);
 
     // Call OS specific open routine for serial port:
     device = PsychIOOSOpenSerialPort(portSpec, finalConfig, errmsg);

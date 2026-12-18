@@ -52,8 +52,8 @@ int PsychSerialWindowsGlueAsyncReadbufferBytesAvailable(PsychSerialDeviceRecord*
 void* PsychSerialWindowsGlueReaderThreadMain(void* deviceToCast)
 {
     char errmsg[1024];
-    int rc, nread;
-    int navail;
+    int rc, nread, nreadreq;
+    int navail,nfree;
     int tmpcurpos, naccumread;
     unsigned char lastcharacter, lineterminator;
     double dt, oldt;
@@ -64,18 +64,35 @@ void* PsychSerialWindowsGlueReaderThreadMain(void* deviceToCast)
 
     // Get a handle to our device struct: These pointers must not be NULL!!!
     PsychSerialDeviceRecord* device = (PsychSerialDeviceRecord*) deviceToCast;
+    if (verbosity > 5) 
+        PsychPrintfIOPort("PTB-INFO: Background read thread started for device \"%s\".\n", device->portSpec);
 
     // Try to raise our priority: We ask to switch ourselves (NULL) to priority class 1 aka
     // round robin realtime scheduling, with a tweakPriority of +1, ie., raise the relative
     // priority level by +1 wrt. to the current level:
     if ((rc = PsychSetThreadPriority(NULL, 1, 1)) > 0) {
-        if (verbosity > 0) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Failed to switch to realtime priority [%i]!\n", rc);
+        if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Failed to switch to realtime priority [%i]!\n", rc);
     }
 
     // Perform initial check for device errors, clear error state:
     errmsg[0] = 0;
     if ((rc=PsychIOOSCheckError(device, &errmsg[0]))>0) {
-        if (verbosity > 0) printf("PTB-ERROR: In startup of IOPort:PsychSerialWindowsGlueReaderThreadMain(): Errorcheck on device %s returned errorcode (%d) [%s]! Trying to recover.\n", device->portSpec, rc, errmsg);
+        if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In startup of IOPort:PsychSerialWindowsGlueReaderThreadMain(): Errorcheck on device %s returned errorcode (%d) [%s]! Trying to recover.\n", device->portSpec, rc, errmsg);
+    }
+
+    if (device->isBlockingBackgroundRead != 0) {
+        // This used to be inside the main loop, but, while the thread is running, neither device->readTimeout
+        // can change nor is SetCommTimeouts() called elsewhere. Nor is it a good idea to change such parameters
+        // during a potentially ongoing data transmission. Therefore, we better do this outside of the loop.
+
+        // Set filedescriptor to blocking mode:
+        device->timeouts.ReadIntervalTimeout = (int) (device->readTimeout * 1000 + 0.5);
+        device->timeouts.ReadTotalTimeoutMultiplier = device->timeouts.ReadIntervalTimeout;
+        device->timeouts.ReadTotalTimeoutConstant = 0;
+
+        if (SetCommTimeouts(device->fileDescriptor, &(device->timeouts)) == 0) {
+            if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Error calling SetCommTimeouts on device %s for blocking read - (%d).\n", device->portSpec, GetLastError());
+        }
     }
 
     // Init reference timestamp of last scan:
@@ -84,217 +101,290 @@ void* PsychSerialWindowsGlueReaderThreadMain(void* deviceToCast)
 
     // Main loop: Runs until external thread cancellation signal device->abortThreadReq set to non-zero:
     while (0 == device->abortThreadReq) {
-        if (verbosity > 9) printf("IOPort-DEBUG: In PsychSerialWindowsGlueReaderThreadMain(): New loop iteration, abortflag = %i, checking abort signal.\n", device->abortThreadReq);
+        if (verbosity > 9) PsychPrintfIOPort("IOPort-DEBUG: In PsychSerialWindowsGlueReaderThreadMain(): New loop iteration, abortflag = %i, checking abort signal.\n", device->abortThreadReq);
         PsychTestCancelThread(&(device->readerThread));
 
-        if (verbosity > 9) printf("IOPort-DEBUG: In PsychSerialWindowsGlueReaderThreadMain(): New loop iteration, abortflag = %i, abort signal negative.\n", device->abortThreadReq);
+        if (verbosity > 9) PsychPrintfIOPort("IOPort-DEBUG: In PsychSerialWindowsGlueReaderThreadMain(): New loop iteration, abortflag = %i, abort signal negative.\n", device->abortThreadReq);
 
         errmsg[0] = 0;
         if ((rc=PsychIOOSCheckError(device, &errmsg[0]))>0) {
-            if (verbosity > 0) printf("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Errorcheck on device %s returned errorcode (%d) [%s]! Trying to recover.\n", device->portSpec, rc, errmsg);
+            if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Errorcheck on device %s returned errorcode (%d) [%s]! Trying to recover.\n", device->portSpec, rc, errmsg);
         }
 
-        // Polling read requested?
-        if (device->isBlockingBackgroundRead == 0) {
-            // Polling operation:
-
-            // Enough data available for read of requested granularity?
-            if (ClearCommError(device->fileDescriptor, &dummy, &dstatus)==0) {
-                if (verbosity > 0) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): ClearCommError() bytes available query on device %s returned error code (%d)!\n", device->portSpec, GetLastError());
-            }
-            navail = (int) dstatus.cbInQue;
-
-            // If not, we sleep for some time, then retry:
-            while(navail < device->readGranularity) {
-                // Cancellation point: Test for cancel request and terminate, if so:
-                if (device->abortThreadReq > 0) return(0);
-                PsychTestCancelThread(&(device->readerThread));
-
-                // Yield...
-                PsychYieldIntervalSeconds(device->pollLatency);
-
-                // ... and retest:
-                if (ClearCommError(device->fileDescriptor, &dummy, &dstatus)==0) {
-                    if (verbosity > 0) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): ClearCommError() bytes available query on device %s returned error code (%d)!\n", device->portSpec, GetLastError());
-                }
-                navail = (int) dstatus.cbInQue;
-            }
-        }
-        else {
-            // Non-polling operation. We perform a blocking read on the device.
-            // Assuming the masterthread doesn't perform any non-blocking operations,
-            // which would screw us or it, this is safe. The read() call is a thread cancellation
-            // point, so we can be safely aborted by the masterthread even if blocked on
-            // input.
-
-            // Set filedescriptor to blocking mode:
-            device->timeouts.ReadIntervalTimeout = (int) (device->readTimeout * 1000 + 0.5);
-            device->timeouts.ReadTotalTimeoutMultiplier = device->timeouts.ReadIntervalTimeout;
-            device->timeouts.ReadTotalTimeoutConstant = 0;
-
-            if (SetCommTimeouts(device->fileDescriptor, &(device->timeouts)) == 0) {
-                if (verbosity > 0) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Error calling SetCommTimeouts on device %s for blocking read - (%d).\n", device->portSpec, GetLastError());
-            }
-        }
-
-        // Zerofill the space we're gonna read in next read() request, so we have a nice
-        // clean buffersegment in case of a short-read, e.g., in cooked mode on end-of-line:
-        memset(&(device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)]), 0, device->readGranularity);
-
-        // Async linebuffered read op?
-        if (device->readFilterFlags & kPsychIOPortAsyncLineBufferFiltering) {
-            // Emulation of linebuffered readop, similar to Unix cooked, canonical input processing mode:
-            tmpcurpos = (device->readerThreadWritePos) % (device->readBufferSize);
-            lineterminator = device->lineTerminator;
-            lastcharacter  = lineterminator + 1;
+        // Optimize the readout for a special case by reading all available data in one go.
+        if (device->isBlockingBackgroundRead != 0 &&  device->readFilterFlags == 0) {
+            // Pseudo-loop for easily breaking out in case of an error.
             naccumread = 0;
-            t = DBL_MIN;
-
-            // Repeat reading until a maximum of readGranularity bytes has been read or until
-            // lineterminator character is encountered, whatever comes first:
-            while ( (naccumread < device->readGranularity) && (lastcharacter != lineterminator) ) {
-                // Check for termination request:
-                if (device->abortThreadReq > 0) return(0);
-                PsychTestCancelThread(&(device->readerThread));
-
-                // Read 1 Byte:
-                if (ReadFile(device->fileDescriptor, &lastcharacter, 1, (LPDWORD) &nread, NULL) == 0) {
-                    // Some error:
-                    nread = -1;
-                }
-
-                if (nread > 0) {
-                    // Put it into readBuffer:
-                    device->readBuffer[tmpcurpos++] = lastcharacter;
-
-                    // Get representative timestamp of "start of line terminated new line" for first received byte:
-                    if (0 == naccumread) PsychGetAdjustedPrecisionTimerSeconds(&t);
-
-                    // Increment count of received bytes:
-                    naccumread++;
-                }
-                else {
-                    // 1 Byte read failed!
-
-                    // Diagnostic:
-                    if (verbosity > 5) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Linebuffered read: Failed to read 1 byte of data for reason [%d] at relative position %i! Padding...\n", GetLastError(), naccumread);
-
-                    // Break out of while() loop:
+            for (;;) {
+                // Read the first quantum, possibly wait for it.
+                nfree = device->readBufferSize - PsychSerialWindowsGlueAsyncReadbufferBytesAvailable(device);
+                nread = 0;
+                if (ReadFile(device->fileDescriptor, &(device->readBuffer[device->readerThreadWritePos % device->readBufferSize]), device->readGranularity, (LPDWORD) &nread, NULL) == 0) {
+                    if (verbosity > 5) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Error during blocking read from device %s - (%d) [%d,%d].\n", device->portSpec, GetLastError(), device->readerThreadWritePos,device->readBufferSize,device->readGranularity );
                     break;
                 }
+                naccumread = nread;
+                if (naccumread < device->readGranularity) {
+                    // There must have been a timeout. We don't require strict device->readGranularity at the  
+                    // lower protocol levels, which is why we give it a second chance before throwing an error.
+                    nread = 0;
+                    ReadFile(device->fileDescriptor, &(device->readBuffer[device->readerThreadWritePos  % device->readBufferSize + naccumread]), device->readGranularity - naccumread, (LPDWORD) &nread, NULL);
+                    naccumread += nread;
+                    if (naccumread < device->readGranularity) 
+                        PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Timeout during blocking read from device %s - (ignoring %d bytes).\n", device->portSpec, naccumread);
+                    naccumread = 0;
+                    break;
+                }
+                // Determine how much data is currently available
+                if (ClearCommError(device->fileDescriptor, &dummy, &dstatus)==0) {
+                    if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): ClearCommError() bytes available query on device %s returned error code (%d)!\n", device->portSpec, GetLastError());
+                    // We still need a timestamp for the one quantum we have received already.
+                    PsychGetAdjustedPrecisionTimerSeconds(&t);
+                    break;
+                }
+                navail = ((int)dstatus.cbInQue / device->readGranularity) * device->readGranularity;
+                // Take the read completion timestamp - not the completion at our level but at the OS or bus level (ideally).
+                PsychGetAdjustedPrecisionTimerSeconds(&t);
+                // Detect read buffer overflow. 
+                if (nfree >= device->readGranularity && nfree < naccumread + navail) {
+                    // nfree was good enough for the first quantum but is insufficient for more. Still, we used a blocking call
+                    // for reading the first quantum, so the situation might have changed meanwhile and an update of nfree may be
+                    // useful before making the final decision.
+                    nfree = device->readBufferSize - PsychSerialWindowsGlueAsyncReadbufferBytesAvailable(device);
+                }
+                if (nfree < naccumread + navail) {
+                    // Read buffer overflow. Even though the buffer overflow might just be imminent at this point, it also could have 
+                    // happened already, namely when having read the first quantum into a completely full buffer. In either case, this is 
+                    // close enough to call it, without putting any effort in trying to remedy the situation other than taking 
+                    // some load off the system and throttling ourselves. We follow the behavior of the main thread regarding read 
+                    // buffer overflows by treating this condition as non-fatal and printing the error message unconditionally.
+                    PurgeComm(device->fileDescriptor, PURGE_RXABORT | PURGE_RXCLEAR);
+                    PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Detected read buffer overflow on device %s. Purging low-level input data!\n", device->portSpec);
+                    naccumread = 0;
+                    break;
+                }
+                // Read readily available bytes (without caring about read buffer overflows here, just wraparounds).
+                // Normally, reading is done within one iteration of the following loop.
+                while (navail > 0) {
+                    // How many bytes are there in the reaadbuffer before the next wraparound?
+                    nreadreq = device->readBufferSize - ((device->readerThreadWritePos + naccumread) % device->readBufferSize);
+                    if (nreadreq > navail)
+                        nreadreq = navail;
+                    nread = 0;
+                    if (ReadFile(device->fileDescriptor, &device->readBuffer[(device->readerThreadWritePos+naccumread) % device->readBufferSize], nreadreq, (LPDWORD) &nread, NULL) == 0) {
+                        // This is likely a severe error, given that the data was advertised already. Hence, we don't
+                        // take any more measures except breaking out of the loop.
+                        PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialUnixGlueReaderThreadMain(): Error during blocking read from device %s. %i of %i bytes read, and/or err=%d)! Ignoring read bytes...\n", device->portSpec, nread, nreadreq, GetLastError());
+                        break;
+                    }
+                    naccumread += nread;
+                    navail -= nread;
+                }
+                break;
             }
-
-            // Done with this read quantum, either due to error, line-terminator reached, or readGranularity bytes stored.
-
-            // Increment serial bytes received counter:
-            device->asyncReadBytesCount += (naccumread > 0) ? naccumread : 0;
-        }
-        else {
-            // Standard non-linebuffered readop:
-
-            // How much data to read? We use the last 8-Bytes of a readGranularity quantum for our
-            // serial bytes counter and our dt to last scan time if kPsychIOPortCMUPSTFiltering is active:
-            naccumread = (device->readFilterFlags & kPsychIOPortCMUPSTFiltering) ? (device->readGranularity - 8) : device->readGranularity;
-            if (naccumread < 0) naccumread = 0;
-
-            // Enough data available. Read it!
-            if (ReadFile(device->fileDescriptor, &(device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)]), naccumread, (LPDWORD) &nread, NULL) == 0) {
-                // Some error:
-                if (verbosity > 0) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Error during blocking read from device %s - (%d).\n", device->portSpec, GetLastError());
-            }
-
-            // Sufficient amount read?
-            if (nread != naccumread) {
-                // Should not happen, unless device is in cooked (canonical) input processing mode, where any read() will
-                // at most return the content of a single line of buffered input, regardless of requested amount. In this
-                // case it is not only a perfectly valid and expected result, but also safe, because our memset() above will
-                // zero-fill the remainder of the buffer with a defined value. For this reason we only output an error
-                // if high verbosity level is selected for debug output.
-
-                // One special case: Zero bytes read due to read timeout exceeded. In this case we just skip and retry,
-                // instead of storing a complete zero-filled block of readGranularity bytes. Padding is nice, but returning
-                // completely empty data, which is indistinguishable from a sequence of zeros is not good. This caused serious
-                // pain when trying to receive one-byte scanner triggers, and it timed out due to scan not yet started and the
-                // valid scanner trigger bytes are value==zero bytes, indistinguishable by usercode from timeout. This injected
-                // "ghost triggers" from the usercodes perspective, very bad! Note that the actual timeout case is handled by
-                // the high level read code by independent checking for timeout. The high level code will hit timeout if we
-                // hit this "continue" too often, and will return a empty [] variable, reliably signalling to calling code that
-                // timeout occured - something that can be cleanly handled by caller.
-                if (nread == 0) continue;
-
-                if (verbosity > 5) fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Failed to read %i bytes of data for unknown reason (Got only %i bytes)! Padding...\n", naccumread, nread);
-            }
-
-            // Take read completion timestamp:
-            PsychGetAdjustedPrecisionTimerSeconds(&t);
-
-            // Compute timedelta to last read() scan:
-            dt = t - oldt;
-            oldt = t;
-
-            // Increment serial bytes received counter:
-            device->asyncReadBytesCount += (nread > 0) ? nread : 0;
-
-            // Filtermode for filtering out CR and LF characters active (e.g., for UBW32-Bitwhacker with StickOS)?
-            if ((device->readFilterFlags & kPsychIOPortCRLFFiltering) &&
-                ((device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == 10) ||
-                 (device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == 13))) {
-                // Current read byte is code 10 or 13 aka CR or LF. Discard & Skip:
+            if (naccumread==0)
+            {
+                //--- Some error occurred. Continue with the next main loop iteration, but pace ourselves.
+                PsychYieldIntervalSeconds(0.005);
                 continue;
             }
+            device->asyncReadBytesCount += naccumread;
+            // Assign timestamps.
+            for (nread=naccumread/device->readGranularity-1; nread>=0;  nread--) {
+                device->timeStamps[(device->readerThreadWritePos / device->readGranularity + nread) % (device->readBufferSize / device->readGranularity)] = t;
+            }
+        }
+        else {
+            // Read one quantum.
+            // Polling read requested?
+            if (device->isBlockingBackgroundRead == 0) {
+                // Polling operation:
 
-            // Filtermode for CMU button box or PST button box enabled?
-            if (device->readFilterFlags & kPsychIOPortCMUPSTFiltering) {
-                // Special input data filter for the CMU button box and the PST button box.
-                // Both boxes are hillarious masterpieces of totally braindamaged protocol design.
-                // They send a continous stream of status bytes, at a rate of 1000 Hz (!?!), regardless
-                // if the status of the box has changed or not, instead of just sending a status update
-                // when actually something has changed. This creates a lot of load on the host computer
-                // and a s***load of redundant data. As these shoddy beasts are still sold to customers,
-                // and quite widespread, we implement special filtering. We check each received byte if
-                // it matches its predecessor. If so, we discard it, as it is redundant.
-                if ((device->readerThreadWritePos > 0) && (device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == lastcharacter)) {
-                    // Current read byte value is identical to last stored value.
-                    // --> No status change, therefore no reason to store this redundant value.
-                    // We skip processing and wait for the next byte:
+                // Enough data available for read of requested granularity?
+                if (ClearCommError(device->fileDescriptor, &dummy, &dstatus)==0) {
+                    if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): ClearCommError() bytes available query on device %s returned error code (%d)!\n", device->portSpec, GetLastError());
+                }
+                navail = (int) dstatus.cbInQue;
+
+                // If not, we sleep for some time, then retry:
+                while(navail < device->readGranularity) {
+                    // Cancellation point: Test for cancel request and terminate, if so:
+                    if (device->abortThreadReq > 0) return(0);
+                    PsychTestCancelThread(&(device->readerThread));
+
+                    // Yield...
+                    PsychYieldIntervalSeconds(device->pollLatency);
+
+                    // ... and retest:
+                    if (ClearCommError(device->fileDescriptor, &dummy, &dstatus)==0) {
+                        if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): ClearCommError() bytes available query on device %s returned error code (%d)!\n", device->portSpec, GetLastError());
+                    }
+                    navail = (int) dstatus.cbInQue;
+                }
+            } else {
+                // Non-polling operation. We perform a blocking read on the device.
+                // Assuming the masterthread doesn't perform any non-blocking operations,
+                // which would screw us or it, this is safe. The read() call is a thread cancellation
+                // point, so we can be safely aborted by the masterthread even if blocked on
+                // input.
+                ;
+            }
+
+            // Zerofill the space we're gonna read in next read() request, so we have a nice
+            // clean buffersegment in case of a short-read, e.g., in cooked mode on end-of-line:
+            memset(&(device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)]), 0, device->readGranularity);
+
+            // Async linebuffered read op?
+            if (device->readFilterFlags & kPsychIOPortAsyncLineBufferFiltering) {
+                // Emulation of linebuffered readop, similar to Unix cooked, canonical input processing mode:
+                tmpcurpos = (device->readerThreadWritePos) % (device->readBufferSize);
+                lineterminator = device->lineTerminator;
+                lastcharacter  = lineterminator + 1;
+                naccumread = 0;
+                t = DBL_MIN;
+
+                // Repeat reading until a maximum of readGranularity bytes has been read or until
+                // lineterminator character is encountered, whatever comes first:
+                while ( (naccumread < device->readGranularity) && (lastcharacter != lineterminator) ) {
+                    // Check for termination request:
+                    if (device->abortThreadReq > 0) return(0);
+                    PsychTestCancelThread(&(device->readerThread));
+
+                    // Read 1 Byte:
+                    if (ReadFile(device->fileDescriptor, &lastcharacter, 1, (LPDWORD) &nread, NULL) == 0) {
+                        // Some error:
+                        nread = -1;
+                    }
+
+                    if (nread > 0) {
+                        // Put it into readBuffer:
+                        device->readBuffer[tmpcurpos++] = lastcharacter;
+
+                        // Get representative timestamp of "start of line terminated new line" for first received byte:
+                        if (0 == naccumread) PsychGetAdjustedPrecisionTimerSeconds(&t);
+
+                        // Increment count of received bytes:
+                        naccumread++;
+                    }
+                    else {
+                        // 1 Byte read failed!
+
+                        // Diagnostic:
+                        if (verbosity > 5) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Linebuffered read: Failed to read 1 byte of data for reason [%d] at relative position %i! Padding...\n", GetLastError(), naccumread);
+
+                        // Break out of while() loop:
+                        break;
+                    }
+                }
+
+                // Done with this read quantum, either due to error, line-terminator reached, or readGranularity bytes stored.
+
+                // Increment serial bytes received counter:
+                device->asyncReadBytesCount += (naccumread > 0) ? naccumread : 0;
+            }
+            else {
+                // Standard non-linebuffered readop:
+
+                // How much data to read? We use the last 8-Bytes of a readGranularity quantum for our
+                // serial bytes counter and our dt to last scan time if kPsychIOPortCMUPSTFiltering is active:
+                naccumread = (device->readFilterFlags & kPsychIOPortCMUPSTFiltering) ? (device->readGranularity - 8) : device->readGranularity;
+                if (naccumread < 0) naccumread = 0;
+
+                // Enough data available. Read it!
+                if (ReadFile(device->fileDescriptor, &(device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)]), naccumread, (LPDWORD) &nread, NULL) == 0) {
+                    // Some error:
+                    if (verbosity > 0) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Error during blocking read from device %s - (%d).\n", device->portSpec, GetLastError());
+                }
+
+                // Sufficient amount read?
+                if (nread != naccumread) {
+                    // Should not happen, unless device is in cooked (canonical) input processing mode, where any read() will
+                    // at most return the content of a single line of buffered input, regardless of requested amount. In this
+                    // case it is not only a perfectly valid and expected result, but also safe, because our memset() above will
+                    // zero-fill the remainder of the buffer with a defined value. For this reason we only output an error
+                    // if high verbosity level is selected for debug output.
+
+                    // One special case: Zero bytes read due to read timeout exceeded. In this case we just skip and retry,
+                    // instead of storing a complete zero-filled block of readGranularity bytes. Padding is nice, but returning
+                    // completely empty data, which is indistinguishable from a sequence of zeros is not good. This caused serious
+                    // pain when trying to receive one-byte scanner triggers, and it timed out due to scan not yet started and the
+                    // valid scanner trigger bytes are value==zero bytes, indistinguishable by usercode from timeout. This injected
+                    // "ghost triggers" from the usercodes perspective, very bad! Note that the actual timeout case is handled by
+                    // the high level read code by independent checking for timeout. The high level code will hit timeout if we
+                    // hit this "continue" too often, and will return a empty [] variable, reliably signalling to calling code that
+                    // timeout occured - something that can be cleanly handled by caller.
+                    if (nread == 0) continue;
+
+                    if (verbosity > 5) PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Failed to read %i bytes of data for unknown reason (Got only %i bytes)! Padding...\n", naccumread, nread);
+                }
+
+                // Take read completion timestamp:
+                PsychGetAdjustedPrecisionTimerSeconds(&t);
+
+                // Compute timedelta to last read() scan:
+                dt = t - oldt;
+                oldt = t;
+
+                // Increment serial bytes received counter:
+                device->asyncReadBytesCount += (nread > 0) ? nread : 0;
+
+                // Filtermode for filtering out CR and LF characters active (e.g., for UBW32-Bitwhacker with StickOS)?
+                if ((device->readFilterFlags & kPsychIOPortCRLFFiltering) &&
+                    ((device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == 10) ||
+                     (device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == 13))) {
+                    // Current read byte is code 10 or 13 aka CR or LF. Discard & Skip:
                     continue;
                 }
-                else {
-                    // Store current character as "lastcharacter" reference for next iteration:
-                    lastcharacter = device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)];
 
-                    // Store new counter as a 32-bit unsigned int, which may possibly be not 32-bit boundary aligned
-                    // on the target architecture!
-                    *((unsigned int*) &(device->readBuffer[(device->readerThreadWritePos+1) % (device->readBufferSize)])) = (unsigned int) device->asyncReadBytesCount;
-                    // Store dt as a 32 bit unsigned int: It contains dt in microseconds - That resolution should be more than sufficient!
-                    *((unsigned int*) &(device->readBuffer[(device->readerThreadWritePos+5) % (device->readBufferSize)])) = (unsigned int) (dt * 1e6);
+                // Filtermode for CMU button box or PST button box enabled?
+                if (device->readFilterFlags & kPsychIOPortCMUPSTFiltering) {
+                    // Special input data filter for the CMU button box and the PST button box.
+                    // Both boxes are hillarious masterpieces of totally braindamaged protocol design.
+                    // They send a continous stream of status bytes, at a rate of 1000 Hz (!?!), regardless
+                    // if the status of the box has changed or not, instead of just sending a status update
+                    // when actually something has changed. This creates a lot of load on the host computer
+                    // and a s***load of redundant data. As these shoddy beasts are still sold to customers,
+                    // and quite widespread, we implement special filtering. We check each received byte if
+                    // it matches its predecessor. If so, we discard it, as it is redundant.
+                    if ((device->readerThreadWritePos > 0) && (device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)] == lastcharacter)) {
+                        // Current read byte value is identical to last stored value.
+                        // --> No status change, therefore no reason to store this redundant value.
+                        // We skip processing and wait for the next byte:
+                        continue;
+                    }
+                    else {
+                        // Store current character as "lastcharacter" reference for next iteration:
+                        lastcharacter = device->readBuffer[(device->readerThreadWritePos) % (device->readBufferSize)];
+
+                        // Store new counter as a 32-bit unsigned int, which may possibly be not 32-bit boundary aligned
+                        // on the target architecture!
+                        *((unsigned int*) &(device->readBuffer[(device->readerThreadWritePos+1) % (device->readBufferSize)])) = (unsigned int) device->asyncReadBytesCount;
+                        // Store dt as a 32 bit unsigned int: It contains dt in microseconds - That resolution should be more than sufficient!
+                        *((unsigned int*) &(device->readBuffer[(device->readerThreadWritePos+5) % (device->readBufferSize)])) = (unsigned int) (dt * 1e6);
+                    }
                 }
-            }
-        }    // End of regular non-linebuffered readop.
+            }    // End of regular non-linebuffered readop.
 
-        // Store timestamp for this read chunk of data:
-        device->timeStamps[(device->readerThreadWritePos / device->readGranularity) % (device->readBufferSize / device->readGranularity)] = t;
+            // Store timestamp for this read chunk of data:
+            device->timeStamps[(device->readerThreadWritePos / device->readGranularity) % (device->readBufferSize / device->readGranularity)] = t;
+
+            naccumread = device->readGranularity;
+        }
 
         // Try to lock, block until available if not available:
         if ((rc=PsychLockMutex(&(device->readerLock)))) {
-            // This could potentially kill Matlab, as we're printing from outside the main interpreter thread.
-            // Use fprintf() instead of the overloaded printf() (aka mexPrintf()) in the hope that we don't
-            // wreak havoc -- maybe it goes to the system log, which should be safer...
-            fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): mutex_lock failed.\n");
+            PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): mutex_lock failed.\n");
 
             // Commit suicide:
             return(0);
         }
 
         // Update linear write pointer:
-        device->readerThreadWritePos += device->readGranularity;
+        device->readerThreadWritePos += naccumread;
 
         // Need to unlock the mutex:
         if ((rc=PsychUnlockMutex(&(device->readerLock)))) {
-            // This could potentially kill Matlab, as we're printing from outside the main interpreter thread.
-            // Use fprintf() instead of the overloaded printf() (aka mexPrintf()) in the hope that we don't
-            // wreak havoc -- maybe it goes to the system log, which should be safer...
-            fprintf(stderr, "PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Last mutex_unlock in termination failed.\n");
+            PsychPrintfIOPort("PTB-ERROR: In IOPort:PsychSerialWindowsGlueReaderThreadMain(): Last mutex_unlock in termination failed.\n");
 
             // Commit suicide:
             return(0);
@@ -1341,33 +1431,32 @@ int PsychIOOSReadSerialPort( PsychSerialDeviceRecord* device, void** readdata, u
         // Compute startindex in buffer for readout operation:
         raPos = (device->clientThreadReadPos) % (device->readBufferSize);
 
-        // Exceeding the end of the buffer?
-        if (raPos + nread - 1 >= (int) device->readBufferSize) {
-            // Yes: Need an intermediate bounce-buffer to make this safe:
-            if (device->bounceBufferSize < nread) {
-                free(device->bounceBuffer);
-                device->bounceBuffer = NULL;
-                device->bounceBufferSize = 0;
-            }
-
-            if (NULL == device->bounceBuffer) {
-                // (Re-)allocate bounceBuffer. Allocate at least 4096 Bytes, ie., one memory page.
-                // Anything smaller would be just plain inefficient speed-wise:
-                device->bounceBufferSize = (nread < 4096) ? 4096 : nread;
-                device->bounceBuffer = (unsigned char*) calloc(sizeof(unsigned char), device->bounceBufferSize);
-            }
-
-            // Copy data to bounce-buffer, take wraparound in readBuffer into account:
-            for(i = 0; i < nread; i++, raPos++) device->bounceBuffer[i] = device->readBuffer[raPos % (device->readBufferSize)];
-            *readdata = (void*) device->bounceBuffer;
+        // Always use a bounce buffer (whether or not data crosses the wraparound in the read buffer).
+        // This makes the detection of buffer overruns by the read thread reliable (currently, only for 
+        // the special case of "device->isBlockingBackgroundRead != 0 &&  device->readFilterFlags == 0",
+        // which has no overflow detection implemented at all - at the reader thread level and in a prudent way).
+        // The overflow detection above is actually too early to catch an overflow reliably. Another 
+        // problem is to ensure that the read index will only be increased after the according data has been  
+        // truly consumed, which is why we always use the bounce buffer, and not just when the data crosses 
+        // the wraparound.
+        if (device->bounceBufferSize < device->readBufferSize) {
+            free(device->bounceBuffer);
+            device->bounceBuffer = NULL;
+            device->bounceBufferSize = 0;
         }
-        else {
-            // No: Can directly copy from readBuffer, starting at raPos:
-            *readdata = (void*) &(device->readBuffer[raPos]);
+        if (NULL == device->bounceBuffer) {
+            // (Re-)allocate bounceBuffer. 
+            device->bounceBufferSize = device->readBufferSize;
+            device->bounceBuffer = (unsigned char*) calloc(sizeof(unsigned char), device->bounceBufferSize);
         }
+
+        // Copy data to bounce-buffer, take wraparound in readBuffer into account:
+        for(i = 0; i < nread; i++, raPos++) device->bounceBuffer[i] = device->readBuffer[raPos % (device->readBufferSize)];
+        *readdata = (void*) device->bounceBuffer;
 
         // Retrieve timestamp for this read chunk of data:
-        *timestamp = device->timeStamps[(device->clientThreadReadPos / device->readGranularity) % (device->readBufferSize / device->readGranularity)];
+        i = (device->isBlockingBackgroundRead != 0 &&  device->readFilterFlags == 0)? nread - device->readGranularity : 0;
+        *timestamp = device->timeStamps[((device->clientThreadReadPos + i) / device->readGranularity) % (device->readBufferSize / device->readGranularity)];
 
         // Update of read-pointer:
         device->clientThreadReadPos += nread;
