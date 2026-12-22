@@ -1898,6 +1898,11 @@ psych_bool PsychCreateLinuxDisplaySurface(PsychVulkanWindow* window, PsychVulkan
             printf("PsychVulkanCore-INFO: gpu %i [%s] display %p switched to direct display mode. Setting up for direct display surface.\n", vulkan->deviceIndex,
                    vulkan->deviceProps.deviceName, window->display);
 
+        // This seemingly redundant call is not meant to get plane properties, we do that later down in the code, but
+        // to trigger some internal video mode list rebuilt for our window->display inside Mesa Vulkan drivers. Doing
+        // this after fpAcquireXlibDisplayEXT() can increase robustness against some weird displays:
+        result = vkGetPhysicalDeviceDisplayPlanePropertiesKHR(vulkan->physicalDevice, &planeCount, NULL);
+
         // We have exclusive direct display mode access now. Probe all properties needed to create a fullscreen display surface.
         // Get the video modes supported by the display:
         modeCount = 0;
